@@ -1,0 +1,21 @@
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+index d3399bc..ed393a1 100644
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -251,12 +251,10 @@ done:
+         ver = nt->OptionalHeader.MajorOperatingSystemVersion >= 10 ? NULL : &windows8_1_version_info;
+     }
+ 
+-    if (ver)
+-    {
+-        current_version.dwMajorVersion = ver->major;
+-        current_version.dwMinorVersion = ver->minor;
+-        current_version.dwBuildNumber  = ver->build;
+-    }
++    /*
++     * Keep the configured Windows version.
++     * Do not apply the backward-compatibility downgrade here.
++     */
+     return TRUE;
+ }
+ 

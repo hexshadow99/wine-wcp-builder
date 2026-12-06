@@ -1,30 +1,16 @@
 name: Build Wine WCP
 
 on:
-  schedule:
-    - cron: '0 6 * * *'   # Check daily at 6 AM UTC
   workflow_dispatch:
-    inputs:
-      wine_branch:
-        description: 'Wine branch (e.g., "wine-11.3"). Leave blank to auto-detect latest.'
-        required: false
-        default: 'wine-11.3'
-      arch:
-        description: 'Architecture to build'
-        required: false
-        default: 'both'
-        type: choice
-        options:
-          - both
-          - x86_64
-          - aarch64
-
 permissions:
-  contents: write
+  contents: read
 
 env:
   # GameNative's upstream Wine fork (with Android/Bionic patches)
-  WINE_REPO: TouseefX/wine
+  WINE_REPO: GameNative/wine
+  WINE_BRANCH: wine-11.3
+  WINE_COMMIT: f3761dbd0f86f0c79be444d379255a42b2ae4f52
+  WINE_VERSION: '11.3'
   # Toolchain versions
   NDK_VERSION: '27.3.13750724'
   LLVM_MINGW_VERSION: '20250920'
@@ -34,21 +20,26 @@ env:
   TERMUXFS_TAG: build-20260218
   # Wine prefix files
   PREFIX_REPO: GameNative/bionic-prefix-files
+  PREFIX_COMMIT: 6286ac456e4a8376e053ce1ce4f565bd37cc4af4
+  PREFIX_X86_64_SHA256: 3ecd15f0f3af5e657c590ce499d9e6a061d5b19018be26549f27e64232fa6065
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────
-  # 1. Detect latest Wine version and check if we need to build
+  # 1. Verify pinned Wine commit and check for an existing build
   # ─────────────────────────────────────────────────────────────────────────
   check:
     runs-on: ubuntu-24.04
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
       wine_sha: ${{ steps.check.outputs.wine_sha }}
+      wine_commit: ${{ steps.check.outputs.wine_commit }}
       wine_branch: ${{ steps.check.outputs.wine_branch }}
       wine_version: ${{ steps.check.outputs.wine_version }}
       release_tag: ${{ steps.check.outputs.release_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Detect Wine version and check for existing release
         id: check
@@ -57,32 +48,38 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -n "${{ github.event.inputs.wine_branch || '' }}" ]; then
-            WINE_BRANCH="${{ github.event.inputs.wine_branch }}"
-          else
-            # Auto-detect: use the default branch of GameNative/wine
-            WINE_BRANCH=$(gh api "repos/${WINE_REPO}" --jq '.default_branch')
-            echo "Auto-detected default branch: ${WINE_BRANCH}"
+          REMOTE_SHA="$(gh api "repos/${WINE_REPO}/commits/${WINE_BRANCH}" --jq '.sha')"
+
+          if [ "$REMOTE_SHA" != "$WINE_COMMIT" ]; then
+            echo "::error::The wine-11.3 branch does not match the pinned commit."
+            echo "Expected: $WINE_COMMIT"
+            echo "Actual:   $REMOTE_SHA"
+            exit 1
           fi
 
-          # Extract version number (e.g., "11.3" from "wine-11.3")
-          WINE_VERSION="${WINE_BRANCH#wine-}"
-
-          WINE_SHA=$(gh api "repos/${WINE_REPO}/commits/${WINE_BRANCH}" --jq '.sha[:8]')
-          DATE=$(date +%Y%m%d)
-          RELEASE_TAG="wine-${WINE_VERSION}-build-${DATE}-${WINE_SHA}"
+          WINE_SHA="${WINE_COMMIT:0:12}"
+          BUILD_SHA="$(
+            sha256sum \
+              .github/workflows/build-wine.yml \
+              scripts/setup-deps.sh \
+              scripts/pack-wcp.sh \
+              patches/truefit-windows10-version.patch |
+            sha256sum | cut -c1-16
+          )"
+          RELEASE_TAG="wine-${WINE_VERSION}-truefit-${WINE_SHA}-${BUILD_SHA}"
 
           echo "wine_branch=${WINE_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "wine_version=${WINE_VERSION}" >> "$GITHUB_OUTPUT"
           echo "wine_sha=${WINE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "wine_commit=${WINE_COMMIT}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
           if gh release view "${RELEASE_TAG}" --repo "${{ github.repository }}" > /dev/null 2>&1; then
             echo "should_build=false" >> "$GITHUB_OUTPUT"
-            echo "Release ${RELEASE_TAG} already exists – skipping."
+            echo "Release ${RELEASE_TAG} already exists."
           else
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "Will build: Wine ${WINE_VERSION} (branch ${WINE_BRANCH}, sha ${WINE_SHA})"
+            echo "Will build Wine ${WINE_VERSION}, commit ${WINE_COMMIT}."
           fi
 
   # ─────────────────────────────────────────────────────────────────────────
@@ -90,22 +87,25 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────
   build:
     needs: check
-    if: needs.check.outputs.should_build == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
       matrix:
-        arch: ${{ github.event.inputs.arch == 'x86_64' && fromJson('["x86_64"]') || github.event.inputs.arch == 'aarch64' && fromJson('["aarch64"]') || fromJson('["x86_64", "aarch64"]') }}
+        arch: [x86_64]
       fail-fast: false
 
     env:
       WINE_SHA: ${{ needs.check.outputs.wine_sha }}
+      WINE_COMMIT: ${{ needs.check.outputs.wine_commit }}
       WINE_BRANCH: ${{ needs.check.outputs.wine_branch }}
       WINE_VERSION: ${{ needs.check.outputs.wine_version }}
       RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Free disk space
         run: |
@@ -118,8 +118,25 @@ jobs:
       # ── Clone Wine source ──────────────────────────────────────────────
       - name: Clone Wine
         run: |
+          set -euo pipefail
+
           git clone --depth=1 --branch "${WINE_BRANCH}" \
             "https://github.com/${WINE_REPO}.git" wine-src
+
+          ACTUAL_COMMIT="$(git -C wine-src rev-parse HEAD)"
+
+          echo "Expected commit: ${WINE_COMMIT}"
+          echo "Actual commit:   ${ACTUAL_COMMIT}"
+
+          test "${ACTUAL_COMMIT}" = "${WINE_COMMIT}"
+
+      - name: Apply TrueFit Windows 10 compatibility patch
+        working-directory: wine-src
+        run: |
+          git apply --check "${GITHUB_WORKSPACE}/patches/truefit-windows10-version.patch"
+          git apply "${GITHUB_WORKSPACE}/patches/truefit-windows10-version.patch"
+          git diff --check
+          git diff -- dlls/kernelbase/version.c
 
       # ── Termux sysroot ──────────────────────────────────────────────────
       - name: Download termuxfs
@@ -132,7 +149,7 @@ jobs:
       # ── Android NDK ────────────────────────────────────────────────────
       - name: Cache Android NDK
         id: cache-ndk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/Android/Sdk/ndk/${{ env.NDK_VERSION }}
           key: android-ndk-r27d
@@ -149,7 +166,7 @@ jobs:
       # ── LLVM MinGW (bylaws fork) ────────────────────────────────────────
       - name: Cache LLVM MinGW
         id: cache-llvm-mingw
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/toolchains/llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-ucrt-ubuntu-22.04-x86_64
           key: bylaws-llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
@@ -169,7 +186,7 @@ jobs:
 
       - name: Cache wine-tools
         id: cache-wine-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: wine-src/wine-tools
           key: wine-tools-${{ needs.check.outputs.wine_branch }}-${{ hashFiles('wine-src/configure.ac', 'wine-src/configure') }}
@@ -204,14 +221,18 @@ jobs:
           bash build-scripts/build-step-${{ matrix.arch == 'aarch64' && 'arm64ec' || 'x86_64' }}.sh --install
 
       # ── Package WCP ─────────────────────────────────────────────────────
-      - name: Download prefixPack
+      - name: Download and verify prefixPack
         run: |
+          set -euo pipefail
+
           if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            wget -q "https://github.com/${PREFIX_REPO}/raw/main/prefixPack-x86_64.txz" \
+            wget -q "https://raw.githubusercontent.com/${PREFIX_REPO}/${PREFIX_COMMIT}/prefixPack-x86_64.txz" \
               -O prefixPack.txz
+
+            echo "${PREFIX_X86_64_SHA256}  prefixPack.txz" | sha256sum --check -
           else
-            wget -q "https://github.com/${PREFIX_REPO}/raw/main/prefixPack-arm64ec.txz" \
-              -O prefixPack.txz
+            echo "::error::No verified prefixPack SHA-256 for this architecture."
+            exit 1
           fi
 
       - name: Package WCP
@@ -221,7 +242,7 @@ jobs:
           bash scripts/pack-wcp.sh "${{ matrix.arch }}"
 
       - name: Upload WCP artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: wcp-${{ matrix.arch }}
           path: output/*.wcp*
@@ -233,10 +254,12 @@ jobs:
   release:
     needs: [check, build]
     runs-on: ubuntu-24.04
-    if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    if: needs.check.outputs.should_build == 'true'
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8.0.2
         with:
           path: artifacts
 
@@ -248,7 +271,7 @@ jobs:
           ls -lah release/
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ needs.check.outputs.release_tag }}
           name: "Wine ${{ needs.check.outputs.wine_version }} (${{ needs.check.outputs.release_tag }})"
@@ -261,17 +284,12 @@ jobs:
             Based on [GameNative/wine](https://github.com/GameNative/wine) Wine ${{ needs.check.outputs.wine_version }}
             (upstream Wine with Android/Bionic patches)
 
-            **Source commit:** `${{ needs.check.outputs.wine_sha }}`
+            **Source commit:** `${{ needs.check.outputs.wine_commit }}`
             **Branch:** `${{ needs.check.outputs.wine_branch }}`
 
-            ### WCP Files
-            **Wine type (GameNative):**
-            - `wine-${{ needs.check.outputs.wine_version }}-x86_64.wcp` - x86_64 (Box64 containers)
-            - `wine-${{ needs.check.outputs.wine_version }}-arm64ec.wcp` - ARM64EC (FEX containers)
-
-            **Wine type (Winlator CMOD / Ludashi):**
-            - `wine-${{ needs.check.outputs.wine_version }}-x86_64.wcp.xz`
-            - `wine-${{ needs.check.outputs.wine_version }}-arm64ec.wcp.xz`
+            ### WCP Files (x86_64 / Box64)
+            - `wine-${{ needs.check.outputs.wine_version }}-x86_64.wcp` - GameNative
+            - `wine-${{ needs.check.outputs.wine_version }}-x86_64.wcp.xz` - Winlator CMOD / Ludashi
 
             ### How to install
             Download the `.wcp` and install via the app's WCP manager.
