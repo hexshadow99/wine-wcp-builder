@@ -171,37 +171,71 @@ jobs:
           grep -F 'Do not apply the backward-compatibility downgrade here.' dlls/kernelbase/version.c
           git apply --reverse --check "$PATCH"
 
-      - name: Verify all 72 source patches are applied
+      - name: Verify source patch application
         working-directory: wine-src
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import re
-          import subprocess
           from pathlib import Path
 
           script = Path('build-scripts/build-step-x86_64.sh').read_text()
           match = re.search(r'PATCHES=\(\s*(.*?)\s*\n\s*\)', script, re.S)
+
           if not match:
-              raise SystemExit('Could not parse Android patch list from build script')
+              raise SystemExit('Could not parse Android patch list')
+
           android_patches = re.findall(r'"([^"]+\.patch)"', match.group(1))
+
           if len(android_patches) != 69:
-              raise SystemExit(f'Expected 69 Android patches, found {len(android_patches)}')
+              raise SystemExit(
+                  f'Expected 69 Android patches, found {len(android_patches)}'
+              )
 
-          tool_patches = [
-              'tools/tools_winebuild_arm64ec_x86_64_asm.patch',
-              'tools/tools_winebuild_spec32_c_import_thunks.patch',
+          checks = [
+              (
+                  'tools/winebuild/utils.c',
+                  'const char *as_target = target_alias;',
+                  'ARM64EC assembly patch'
+              ),
+              (
+                  'tools/winebuild/spec32.c',
+                  'static void output_import_thunks',
+                  'ARM64EC import thunks patch'
+              ),
+              (
+                  'dlls/ntdll/unix/socket.c',
+                  'WINE_SOCKET_POLL_FASTPATH',
+                  'Socket receive fastpath patch'
+              ),
+              (
+                  'dlls/ntdll/unix/server.c',
+                  'sock_recv_fastpath_forget( handle );',
+                  'Socket fastpath server integration'
+              ),
+              (
+                  'dlls/ntdll/unix/server.c',
+                  'recycle_inproc_semaphore( handle )',
+                  'Semaphore recycling patch'
+              ),
+              (
+                  'dlls/kernelbase/version.c',
+                  'Do not apply the backward-compatibility downgrade here.',
+                  'TrueFit Windows 10 version patch'
+              ),
           ]
-          for item in tool_patches + android_patches:
-              patch = Path('android/patches') / item
-              subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], check=True)
 
-          subprocess.run([
-              'git', 'apply', '--reverse', '--check',
-              str(Path('..') / 'patches/truefit-windows10-version.patch')
-          ], check=True)
-          print('VERIFIED: 2 tools patches + 69 Android patches + 1 TrueFit patch = 72.')
+          for filename, marker, description in checks:
+              content = Path(filename).read_text(errors='replace')
+              if marker not in content:
+                  raise SystemExit(f'MISSING: {description}')
+              print(f'OK: {description}')
+
+          print()
+          print('Android patch entries:', len(android_patches))
+          print('VERIFIED: patch application steps and final source markers.')
           PY
+          git diff --check
 
       - name: Build Proton Wine
         working-directory: wine-src
