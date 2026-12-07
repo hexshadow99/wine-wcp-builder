@@ -140,7 +140,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -e -o pipefail build-scripts/build-step0.sh
-          test -x wine-tools/winebuild
+          test -x wine-tools/tools/winebuild/winebuild
 
       - name: Build userspace ntsync library
         working-directory: wine-src
